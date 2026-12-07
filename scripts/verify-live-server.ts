@@ -23,16 +23,18 @@ function getCookie(res: Response): string {
 }
 
 async function waitForHealth() {
-  for (let i = 0; i < 40; i++) {
+  let lastErr: unknown;
+  for (let i = 0; i < 20; i++) {
     try {
       const res = await fetch(`${BASE_URL}/api/health`);
       if (res.ok) return await res.json();
-    } catch {
-      // retry
+      lastErr = `HTTP ${res.status}`;
+    } catch (err) {
+      lastErr = err;
     }
     await new Promise((r) => setTimeout(r, 500));
   }
-  throw new Error("Timed out waiting for production Next.js server /api/health");
+  throw new Error(`Timed out waiting for production Next.js server /api/health: ${String(lastErr)}`);
 }
 
 async function run() {
@@ -44,11 +46,10 @@ async function run() {
     fs.renameSync(localDataDir, backupDir);
   }
 
+  const nextBin = path.join(process.cwd(), "node_modules", "next", "dist", "bin", "next");
   const server = spawn(
-    process.platform === "win32" ? "cmd.exe" : "npx",
-    process.platform === "win32"
-      ? ["/c", "npx.cmd", "next", "start", "-p", String(PORT), "-H", "127.0.0.1"]
-      : ["next", "start", "-p", String(PORT), "-H", "127.0.0.1"],
+    process.execPath,
+    [nextBin, "start", "-p", String(PORT), "-H", "127.0.0.1"],
     {
       env: {
         ...process.env,
@@ -219,7 +220,18 @@ async function run() {
       "G5: DELETE /api/audit rejected with 405"
     );
 
-    console.log("✓ ALL live HTTP E2E checks (G1–G5 + all 11+ pages) PASSED!");
+    // 10. Logout invalidates cookie on server against replay
+    const logoutRes = await fetch(`${BASE_URL}/api/auth/logout`, {
+      method: "POST",
+      headers: { cookie: aliceCookie },
+    });
+    assert(logoutRes.status === 200, "Alice logged out (200)");
+    const replayRes = await fetch(`${BASE_URL}/api/auth/me`, {
+      headers: { cookie: aliceCookie },
+    });
+    assert(replayRes.status === 401, "Captured cookie rejected after logout (401)");
+
+    console.log("✓ ALL live HTTP E2E checks (G1–G5 + logout replay + all 12 routes) PASSED!");
   } catch (err) {
     console.error("Server logs:\n", serverLogs);
     throw err;

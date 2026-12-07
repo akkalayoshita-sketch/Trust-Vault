@@ -32,8 +32,8 @@ interface ProfileRow extends Record<string, unknown> {
 
 interface SessionCookiePayload {
   sub: string;
+  jti: string;
   exp: number;
-  nonce: string;
 }
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -61,8 +61,8 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 export function createSignedSessionToken(userId: string): string {
   const payload: SessionCookiePayload = {
     sub: userId,
+    jti: crypto.randomUUID(),
     exp: Date.now() + SESSION_TTL_MS,
-    nonce: crypto.randomBytes(8).toString("hex"),
   };
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   const sig = crypto
@@ -97,7 +97,12 @@ export function verifySignedSessionToken(token: string): SessionCookiePayload | 
     const parsed = JSON.parse(
       Buffer.from(encoded, "base64url").toString("utf8")
     ) as SessionCookiePayload;
-    if (!parsed.sub || typeof parsed.exp !== "number" || parsed.exp <= Date.now()) {
+    if (
+      !parsed.sub ||
+      !parsed.jti ||
+      typeof parsed.exp !== "number" ||
+      parsed.exp <= Date.now()
+    ) {
       return null;
     }
     return parsed;
@@ -164,22 +169,40 @@ function createSupabaseRouteClient(
   });
 }
 
-export function attachSessionCookie(response: NextResponse, token: string): void {
+function shouldUseSecureCookie(request?: Request | NextRequest): boolean {
+  const proto = request?.headers.get("x-forwarded-proto");
+  if (proto) {
+    return proto.split(",")[0].trim().toLowerCase() === "https";
+  }
+  if (request?.url) {
+    return request.url.startsWith("https://");
+  }
+  return (process.env.NEXT_PUBLIC_APP_URL ?? "").startsWith("https://");
+}
+
+export function attachSessionCookie(
+  response: NextResponse,
+  token: string,
+  request?: Request | NextRequest
+): void {
   response.cookies.set(SESSION_COOKIE_NAME, token, {
     httpOnly: true,
     sameSite: "lax",
     path: "/",
-    secure: process.env.NODE_ENV === "production",
+    secure: shouldUseSecureCookie(request),
     maxAge: Math.floor(SESSION_TTL_MS / 1000),
   });
 }
 
-export function clearSessionCookie(response: NextResponse): void {
+export function clearSessionCookie(
+  response: NextResponse,
+  request?: Request | NextRequest
+): void {
   response.cookies.set(SESSION_COOKIE_NAME, "", {
     httpOnly: true,
     sameSite: "lax",
     path: "/",
-    secure: process.env.NODE_ENV === "production",
+    secure: shouldUseSecureCookie(request),
     maxAge: 0,
   });
 }
@@ -212,6 +235,12 @@ export async function getCurrentUser(request?: Request | NextRequest): Promise<A
   if (!token) return null;
   const payload = verifySignedSessionToken(token);
   if (!payload) return null;
+
+  const revokedRes = await db.query<{ jti: string }>(
+    "SELECT jti FROM public.revoked_sessions WHERE jti = $1 LIMIT 1",
+    [payload.jti]
+  );
+  if (revokedRes.rows.length > 0) return null;
 
   const res = await db.query<ProfileRow>(
     "SELECT id, email, full_name, role, NULL AS password_hash, created_at FROM public.profiles WHERE id = $1 LIMIT 1",
@@ -308,7 +337,7 @@ export async function registerUser(
       throw new ApiError(500, "Account created, but session initialization failed.", "SESSION_ERROR");
     }
   } else {
-    attachSessionCookie(response, createSignedSessionToken(user.id));
+    attachSessionCookie(response, createSignedSessionToken(user.id), request);
   }
 
   return user;
@@ -391,7 +420,7 @@ export async function loginUser(
     return mapProfile(row);
   });
 
-  attachSessionCookie(response, createSignedSessionToken(profile.id));
+  attachSessionCookie(response, createSignedSessionToken(profile.id), request);
   return profile;
 }
 
@@ -404,7 +433,19 @@ export async function logoutUser(
 
   if (user) {
     const db = await getDb();
+    const reqCookies = await readAllCookies(request);
+    const token = reqCookies.find((c) => c.name === SESSION_COOKIE_NAME)?.value;
+    const payload = token ? verifySignedSessionToken(token) : null;
+
     await db.transaction(async (tx) => {
+      if (payload?.jti && mode !== "supabase") {
+        await tx.query(
+          `INSERT INTO public.revoked_sessions (jti, user_id)
+           VALUES ($1, $2)
+           ON CONFLICT (jti) DO NOTHING`,
+          [payload.jti, user.id]
+        );
+      }
       await writeAuditLog(tx, {
         actorId: user.id,
         actorEmail: user.email,
@@ -418,7 +459,7 @@ export async function logoutUser(
     const supabase = createSupabaseRouteClient(reqCookies, response);
     await supabase.auth.signOut();
   }
-  clearSessionCookie(response);
+  clearSessionCookie(response, request);
 }
 
 export async function updateUserProfile(

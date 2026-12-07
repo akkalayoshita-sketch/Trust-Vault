@@ -62,4 +62,17 @@ This log records the real prompts, technical decisions, AI/tooling errors detect
   1. Updated `package.json` build script to `next build --webpack` (supported by Next.js 16) to avoid NTFS junction-point creation issues on Windows.
   2. Replaced `next/font/google` with system UI and monospace CSS font stacks in `src/app/layout.tsx` and `src/app/globals.css` so builds succeed offline as well as online.
   3. Replaced `useEffect` theme state synchronization with `useSyncExternalStore` in `src/components/ThemeControls.tsx` (satisfying React 19 hooks rules), fixed the test assertion in `tests/unit-validation-and-audit.test.ts`, and removed unused parameters in `methodNotAllowed`.
-- **Commit & Verification:** Verified with `tsc --noEmit`, `eslint`, `vitest run`, and `next build --webpack` *(local milestone commit added upon completion)*.
+- **Commit & Verification:** Verified with `tsc --noEmit`, `eslint`, `vitest run`, and `next build --webpack` *(local milestone commit `913dc76`)*.
+
+---
+
+## Entry 5 — Server-Side Session Revocation on Logout & Storage Checksum Tampering (Access Control)
+- **Date:** 2026-12-07
+- **Prompt / Goal:** Audit authentication and file delivery paths for replay and storage-tampering weaknesses during final security hardening.
+- **What went wrong / Security gap detected:**
+  1. In standalone local PostgreSQL mode, `logoutUser()` cleared the browser `tv_session` cookie (`maxAge: 0`) but did not invalidate the signed HMAC token on the server. If a malicious client copied the cookie value before clicking Sign out, replaying the `Cookie: tv_session=...` header could keep accessing endpoints until the 24-hour expiration.
+  2. File bytes fetched from storage needed an explicit verification test proving checksum tampering fails closed instead of serving corrupted data.
+- **What was done instead:**
+  1. Added migration `supabase/migrations/003_session_revocations.sql` (`public.revoked_sessions`) and added a unique UUID `jti` claim to every signed session token in `src/lib/auth.ts`. `logoutUser()` now records `jti` inside PostgreSQL, and `getCurrentUser()` rejects any token whose `jti` appears in `revoked_sessions`.
+  2. Added automated tests in `tests/backend-security.test.ts` (replaying captured cookies after logout -> HTTP `401`) and `tests/unit-validation-and-audit.test.ts` (out-of-band storage corruption -> `checksum mismatch` rejection), plus end-to-end verification in `scripts/verify-live-server.ts`.
+- **Commit & Verification:** Verified with `db:migrate`, `tsc --noEmit`, `eslint`, `vitest run`, `next build --webpack`, and `scripts/verify-live-server.ts`.

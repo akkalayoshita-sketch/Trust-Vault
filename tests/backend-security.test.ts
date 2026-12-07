@@ -166,12 +166,17 @@ describe("TrustVault Security Guarantees G1–G5 & Audit Integrity", () => {
     expect(patchData.user.role).toBe("user");
     expect(patchData.user.fullName).toBe("Alice Updated");
 
-    // Logout clears cookie
+    // Logout clears cookie AND revokes token server-side so replay fails (401)
     const outRes = await logoutPost(
       jsonReq("http://localhost:3000/api/auth/logout", "POST", undefined, loginCookie)
     );
     expect(outRes.status).toBe(200);
     expect(outRes.headers.get("set-cookie")).toContain("tv_session=;");
+
+    const replayAfterLogout = await meGet(
+      getReq("http://localhost:3000/api/auth/me", loginCookie)
+    );
+    expect(replayAfterLogout.status).toBe(401);
   });
 
   it("G1: blocks unauthenticated access and cross-user ID guessing on private documents", async () => {
@@ -510,15 +515,9 @@ describe("TrustVault Security Guarantees G1–G5 & Audit Integrity", () => {
     expect(actions.filter((a) => a === "delete")).toHaveLength(1);
 
     // HTTP tamper attempts rejected with 405 Method Not Allowed
-    expect(
-      (await auditPatch(jsonReq("http://localhost:3000/api/audit", "PATCH", {}, alice.cookie))).status
-    ).toBe(405);
-    expect(
-      (await auditDelete(jsonReq("http://localhost:3000/api/audit", "DELETE", {}, alice.cookie))).status
-    ).toBe(405);
-    expect(
-      (await auditPut(jsonReq("http://localhost:3000/api/audit", "PUT", {}, alice.cookie))).status
-    ).toBe(405);
+    expect((await auditPatch()).status).toBe(405);
+    expect((await auditDelete()).status).toBe(405);
+    expect((await auditPut()).status).toBe(405);
 
     // Database-level triggers block UPDATE and DELETE directly in PostgreSQL
     const db = await getDb();

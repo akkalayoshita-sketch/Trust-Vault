@@ -8,8 +8,9 @@ import {
 } from "@/lib/auth";
 import { writeAuditLog, verifyAuditIntegrity } from "@/lib/audit";
 import { getDb, resetTestDb } from "@/lib/db";
-import { resetTestStorage } from "@/lib/storage";
+import { resetTestStorage, putObject } from "@/lib/storage";
 import { sanitizeFilename, validateUploadedFile } from "@/lib/validation";
+import { uploadDocument, serveDocumentBytes } from "@/lib/documents";
 import { POST as registerPost } from "@/app/api/auth/register/route";
 import { GET as auditGet } from "@/app/api/audit/route";
 
@@ -152,5 +153,39 @@ describe("Unit & Edge-Case Verification: Auth, File Validation, and Audit Tamper
     expect(aAuditRes.status).toBe(200);
     const aIntegrity = await verifyAuditIntegrity(db);
     expect(aIntegrity.valid).toBe(true);
+  });
+
+  it("detects silent storage tampering via SHA-256 checksum mismatch", async () => {
+    const db = await getDb();
+    const resA = await registerPost(
+      new NextRequest("http://localhost:3000/api/auth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          fullName: "Integrity Owner",
+          email: "integrity@example.com",
+          password: "Password123!",
+        }),
+      })
+    );
+    const { user } = await resA.json();
+    const doc = await uploadDocument(user, {
+      title: "Integrity Doc",
+      description: "",
+      filename: "integrity.txt",
+      claimedMimeType: "text/plain",
+      bytes: Buffer.from("Original untampered content"),
+    });
+
+    // Simulate out-of-band storage corruption by overwriting storage_key bytes directly
+    const rowRes = await db.query<{ storage_key: string }>(
+      "SELECT storage_key FROM public.documents WHERE id = $1",
+      [doc.id]
+    );
+    await putObject(rowRes.rows[0].storage_key, Buffer.from("Corrupted bytes"), "text/plain");
+
+    await expect(serveDocumentBytes(user, doc.id, "view")).rejects.toThrow(
+      /checksum mismatch/i
+    );
   });
 });
