@@ -4,6 +4,7 @@ const nextConfig: NextConfig = {
   // Explicitly disable Cache Components / React <Activity> route caching so
   // authenticated document views never retain stale revoked state in memory.
   cacheComponents: false,
+  serverExternalPackages: ["@electric-sql/pglite", "pg"],
   turbopack: {
     rules: {
       "*.css": {
