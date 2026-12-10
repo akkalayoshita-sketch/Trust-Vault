@@ -1,6 +1,6 @@
 # TrustVault
 
-**Live Production Deployment:** [https://trust-vault-opal.vercel.app](https://trust-vault-opal.vercel.app)
+**Live Production Deployment:** https://trust-vault-opal.vercel.app/
 
 **Secure Private Document Sharing with Immediate Revocation & a Tamper-Evident Audit Trail**  
 Built for the **Snovasys Fresher Hiring Challenge 2026**.
