@@ -76,3 +76,44 @@ This log records the real prompts, technical decisions, AI/tooling errors detect
   1. Added migration `supabase/migrations/003_session_revocations.sql` (`public.revoked_sessions`) and added a unique UUID `jti` claim to every signed session token in `src/lib/auth.ts`. `logoutUser()` now records `jti` inside PostgreSQL, and `getCurrentUser()` rejects any token whose `jti` appears in `revoked_sessions`.
   2. Added automated tests in `tests/backend-security.test.ts` (replaying captured cookies after logout -> HTTP `401`) and `tests/unit-validation-and-audit.test.ts` (out-of-band storage corruption -> `checksum mismatch` rejection), plus end-to-end verification in `scripts/verify-live-server.ts`.
 - **Commit & Verification:** Verified with `db:migrate`, `tsc --noEmit`, `eslint`, `vitest run`, `next build --webpack`, and `scripts/verify-live-server.ts`.
+
+---
+
+## Entry 6 — Full Project Audit Rescue, Security Hardening & Vercel Readiness
+- **Date:** 2026-12-10
+- **Prompt / Goal:** Execute a complete audit of the existing TrustVault repository, fix Git/credential hygiene, harden authentication, rate limiting, audit checkpoints, and UI integrations, verify all 5 actors against G1–G5, and prepare Vercel + Supabase deployment.
+- **What went wrong / Issues caught during inspection:**
+  1. **Git Index & Credential Hygiene Incident:** A local commit `5d6f57b4` (`"modified backend"`) had accidentally staged deletions for `.gitignore`, `src/`, and `package.json`, added `node_modules/`, `.next/`, and `.trustvault-local-data/` (which even held an orphaned `.trustvault-local-data/.next` folder that caused ESLint to scan thousands of compiled JS warnings), and committed partial `NEXT_PUBLIC_SUPABASE_URL` / `DATABASE_URL` values inside `.env.example`.
+  2. **Missing Serverless Auth Protections & Upload Alignment:** `TRUSTVAULT_RUNTIME_MODE=supabase` or Vercel deployments needed fail-loud config validation if `anon` / `service_role` keys were omitted; password hashing used `scrypt` instead of standard `bcrypt`; login/registration lacked serverless-safe database rate limiting and pre-login cookie revocation (session fixation); audit logs had SHA-256 chaining without server-HMAC checkpoints to detect full-chain rewrites; and the 25 MB upload cap exceeded Vercel's 4.5 MB serverless function request body ceiling.
+  3. **Sandbox Build Error:** Running `next build --webpack` inside the Windows sandbox hit `EPERM: operation not permitted, mkdir '...\_global-error.segments\_global-error'` during multi-worker static page prerendering.
+- **What was done instead:**
+  1. Preserved the local `.env` values cleanly inside gitignored `.env.local`, restored clean placeholders in `.env.example`, reset the broken commit index safely back to `a9786206`, and added `.trustvault-local-data/**` to `eslint.config.mjs`.
+  2. Added `supabase/migrations/004_security_hardening.sql` (`auth_rate_limits` and append-only `audit_checkpoints`), `src/lib/rateLimit.ts` (`429` + `Retry-After`), `bcryptjs` cost-12 password hashing (with legacy `scrypt$` compatibility), session fixation revocation (`revokePriorCookieIfPresent`), HMAC-SHA256 audit checkpoints verified in `verifyAuditIntegrity()`, `vercel.json`, and aligned upload limits to `4 MB` (`UPLOAD_CONSTRAINTS.maxBytes`) with an XHR upload progress bar (`UploadForm.tsx`) and registered-user directory endpoint (`/api/users/directory`) for share selection.
+  3. Verified `next build --webpack` cleanly outside the sandbox and expanded automated coverage with `tests/phase5-hard-gate-matrix.test.ts` (User A/B/C/D + Admin) plus updated `scripts/verify-live-server.ts` HTTP E2E checks.
+- **Verification:** `npm.cmd run db:migrate` (4 migrations), `npx.cmd tsc --noEmit` (0 errors), `npm.cmd run lint` (0 errors/warnings), `npm.cmd test` (3 test files, 11 tests passed), `npm.cmd run build` (clean webpack build), and `npx.cmd tsx scripts/verify-live-server.ts` (all live HTTP checks passed).
+
+---
+
+## Entry 7 — Live Vercel + Supabase Cloud Integration Fixes & Production Verification
+- **Date:** 2026-12-10
+- **Prompt / Goal:** Diagnose the HTTP `500` on the linked Vercel project (`akkalayoshita-sketch/trust-vault`), wire Supabase + Vercel environment variables cleanly, deploy, and execute full G1–G5 verification against the live production URL.
+- **What went wrong / Cloud integration traps caught:**
+  1. Vercel's official Supabase Marketplace integration provisions `POSTGRES_URL` / `POSTGRES_PRISMA_URL` / `POSTGRES_URL_NON_POOLING` rather than `DATABASE_URL`, and `TRUSTVAULT_RUNTIME_MODE`, `SUPABASE_STORAGE_BUCKET`, `TRUSTVAULT_SERVER_SECRET`, and `NEXT_PUBLIC_APP_URL` were not yet set in Vercel Production — causing `/api/health` on the existing deployment to fail with `500`.
+  2. Vercel's pooled `POSTGRES_URL` includes `?sslmode=require`, which causes `pg` v8 to override `ssl: { rejectUnauthorized: false }` unless `sslmode` is stripped from the URL before creating the `pg.Pool`.
+  3. Next.js serverless output tracing does not automatically include runtime-read `supabase/migrations/*.sql` files without `outputFileTracingIncludes`, and Supabase's `postgres` pooler role can encounter `insufficient_privilege` on `storage.objects` policy DDL inside SQL migrations.
+- **What was done instead:**
+  1. Updated `src/lib/config.ts` to resolve `DATABASE_URL || POSTGRES_URL || POSTGRES_PRISMA_URL || POSTGRES_URL_NON_POOLING` and standard `SUPABASE_*` aliases, and added `TRUSTVAULT_RUNTIME_MODE=supabase`, `SUPABASE_STORAGE_BUCKET=trustvault-documents`, `NEXT_PUBLIC_APP_URL`, and a newly generated 64-char sensitive `TRUSTVAULT_SERVER_SECRET` to Vercel Production & Preview.
+  2. Updated `src/lib/db.ts` (`sanitizePgConnectionString`) to strip `sslmode` when connecting with TLS `{ rejectUnauthorized: false }`, configured `outputFileTracingIncludes: { "/**": ["./supabase/migrations/*.sql"] }` in `next.config.ts`, caught `insufficient_privilege` safely in `supabase/migrations/002_storage_bucket.sql`, and added `ensureSupabasePrivateBucket()` in `src/lib/storage.ts`.
+- **Verification:** Re-ran `tsc --noEmit`, `eslint`, and `vitest run` (3/3 files, 11/11 tests passed), deployed via `vercel --prod --yes` to `https://trust-vault-opal.vercel.app`, and passed all 11 live production checks (Supabase Auth registration, private Supabase Storage PDF upload/retrieval, G1–G5 gates, HMAC audit checkpoints, `405` immutability, logout `401`, and `429` rate limit).
+
+---
+
+## Entry 8 — Production CSS Repair: Configuring `@tailwindcss/postcss` for Webpack & Vercel Builds
+- **Date:** 2026-12-11
+- **Prompt / Goal:** Diagnose why `https://trust-vault-opal.vercel.app/` rendered as plain unstyled HTML after deployment and restore the full TrustVault visual design in production.
+- **What went wrong / Root cause diagnosed:**
+  1. Inspecting live `https://trust-vault-opal.vercel.app/_next/static/css/713883ab01de47b7.css` showed Next.js served raw unprocessed `@import "tailwindcss"` (`@theme default { ... }`, `hasFlex=false`) because the project only configured `@tailwindcss/turbopack` in `next.config.ts` (`turbopack.rules`) without `postcss.config.mjs` or `@tailwindcss/postcss`.
+  2. Since `"build"` runs `next build --webpack` (locally and on Vercel), Webpack bypassed `turbopack.rules` and emitted uncompiled CSS with zero generated utility classes.
+- **What was done instead:**
+  1. Installed `@tailwindcss/postcss@4.3.3` cleanly (`devDependencies`), created `postcss.config.mjs` (`plugins: { "@tailwindcss/postcss": {} }`), and removed the conflicting `turbopack.rules` entry in `next.config.ts` per Next.js 16's PostCSS guide (`node_modules/next/dist/docs/app/getting-started/css.md`).
+- **Commit & Verification:** Committed in local `64970e6f`, verified `.next/static/css/57c901a97666378c.css` locally (`hasFlex=True`, `hasGrid=True`, `hasRounded3xl=True`, `hasRawTheme=False`), re-ran `vitest run` (3/3 files, 11/11 tests passed) and `scripts/verify-live-server.ts`, redeployed to Vercel (`dpl_5dyEdo8BZG8TdMpdHR8t97H1micm`), and verified live `https://trust-vault-opal.vercel.app/_next/static/css/03034b85620ee563.css` (`29,522 bytes`, `tailwindcss v4.3.3`, compiled utilities & `light-dark()` tokens), all 10 JS bundles (`200`), and all 11 live production E2E checks (`run id=1796929143816`).

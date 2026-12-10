@@ -5,13 +5,8 @@ const nextConfig: NextConfig = {
   // authenticated document views never retain stale revoked state in memory.
   cacheComponents: false,
   serverExternalPackages: ["@electric-sql/pglite", "pg"],
-  turbopack: {
-    rules: {
-      "*.css": {
-        loaders: ["@tailwindcss/turbopack"],
-        as: "*.css",
-      },
-    },
+  outputFileTracingIncludes: {
+    "/**": ["./supabase/migrations/*.sql"],
   },
   async headers() {
     return [
