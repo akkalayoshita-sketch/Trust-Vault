@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
 import {
@@ -23,11 +24,18 @@ describe("Unit & Edge-Case Verification: Auth, File Validation, and Audit Tamper
     resetTestStorage();
   });
 
-  it("hashes passwords with scrypt and detects tampered session tokens", () => {
+  it("hashes passwords with bcrypt (plus legacy scrypt compatibility) and detects tampered session tokens", () => {
     const hash = hashPassword("SecretPass123");
-    expect(hash.startsWith("scrypt$")).toBe(true);
+    expect(hash.startsWith("$2")).toBe(true);
     expect(verifyPassword("SecretPass123", hash)).toBe(true);
     expect(verifyPassword("WrongPass123", hash)).toBe(false);
+
+    // Legacy scrypt$ verification remains supported
+    const salt = crypto.randomBytes(16).toString("hex");
+    const derived = crypto.scryptSync("LegacyPass123", salt, 64, { N: 16384, r: 8, p: 1 }).toString("hex");
+    const legacyHash = `scrypt$${salt}$${derived}`;
+    expect(verifyPassword("LegacyPass123", legacyHash)).toBe(true);
+    expect(verifyPassword("WrongPass123", legacyHash)).toBe(false);
 
     const token = createSignedSessionToken("user-123");
     const verified = verifySignedSessionToken(token);
@@ -79,7 +87,7 @@ describe("Unit & Edge-Case Verification: Auth, File Validation, and Audit Tamper
     ).toThrow(/does not match/i);
   });
 
-  it("enforces idempotency on duplicate audit operations and blocks unauthorized audit reads", async () => {
+  it("enforces idempotency on duplicate audit operations, HMAC checkpoints, and blocks unauthorized audit reads", async () => {
     // Register two separate users
     const resA = await registerPost(
       new NextRequest("http://localhost:3000/api/auth/register", {
@@ -153,6 +161,7 @@ describe("Unit & Edge-Case Verification: Auth, File Validation, and Audit Tamper
     expect(aAuditRes.status).toBe(200);
     const aIntegrity = await verifyAuditIntegrity(db);
     expect(aIntegrity.valid).toBe(true);
+    expect(aIntegrity.verifiedCheckpoints).toBeGreaterThanOrEqual(2);
   });
 
   it("detects silent storage tampering via SHA-256 checksum mismatch", async () => {

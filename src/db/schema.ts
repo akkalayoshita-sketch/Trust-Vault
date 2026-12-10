@@ -19,6 +19,8 @@ export interface DbAdapter extends DbClient {
   close(): Promise<void>;
 }
 
+const MIGRATION_LOCK_KEY = 884422;
+
 export function getMigrationFiles(): { name: string; sql: string }[] {
   const migrationsDir = path.join(process.cwd(), "supabase", "migrations");
   if (!fs.existsSync(migrationsDir)) {
@@ -36,28 +38,48 @@ export function getMigrationFiles(): { name: string; sql: string }[] {
 }
 
 export async function runMigrations(db: DbAdapter): Promise<string[]> {
-  await db.exec(`
-    CREATE TABLE IF NOT EXISTS public.schema_migrations (
-      name TEXT PRIMARY KEY,
-      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
+  const migrations = getMigrationFiles();
 
-  const appliedRes = await db.query<{ name: string }>(
-    "SELECT name FROM public.schema_migrations ORDER BY name ASC"
-  );
-  const applied = new Set(appliedRes.rows.map((r) => r.name));
-  const newlyApplied: string[] = [];
-
-  for (const migration of getMigrationFiles()) {
-    if (applied.has(migration.name)) continue;
-    await db.exec(migration.sql);
-    await db.query(
-      "INSERT INTO public.schema_migrations (name) VALUES ($1) ON CONFLICT (name) DO NOTHING",
-      [migration.name]
+  // Fast path if schema_migrations already contains every migration
+  try {
+    const existingRes = await db.query<{ name: string }>(
+      "SELECT name FROM public.schema_migrations ORDER BY name ASC"
     );
-    newlyApplied.push(migration.name);
+    const existing = new Set(existingRes.rows.map((r) => r.name));
+    if (migrations.every((m) => existing.has(m.name))) {
+      return [];
+    }
+  } catch {
+    // Table does not exist yet; proceed with locked migration bootstrap
   }
 
-  return newlyApplied;
+  await db.query("SELECT pg_advisory_lock($1)", [MIGRATION_LOCK_KEY]);
+  try {
+    await db.exec(`
+      CREATE TABLE IF NOT EXISTS public.schema_migrations (
+        name TEXT PRIMARY KEY,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+
+    const appliedRes = await db.query<{ name: string }>(
+      "SELECT name FROM public.schema_migrations ORDER BY name ASC"
+    );
+    const applied = new Set(appliedRes.rows.map((r) => r.name));
+    const newlyApplied: string[] = [];
+
+    for (const migration of migrations) {
+      if (applied.has(migration.name)) continue;
+      await db.exec(migration.sql);
+      await db.query(
+        "INSERT INTO public.schema_migrations (name) VALUES ($1) ON CONFLICT (name) DO NOTHING",
+        [migration.name]
+      );
+      newlyApplied.push(migration.name);
+    }
+
+    return newlyApplied;
+  } finally {
+    await db.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]).catch(() => undefined);
+  }
 }

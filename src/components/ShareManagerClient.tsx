@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useState, type FormEvent } from "react";
 import { Check, Copy, ShieldX, UserPlus } from "lucide-react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { formatTimestamp } from "@/components/FormatHelpers";
@@ -17,16 +17,25 @@ export interface ShareItem {
   revokedAt: string | null;
 }
 
+export interface DirectoryRecipient {
+  id: string;
+  email: string;
+  fullName: string;
+}
+
 export function ShareManagerClient({
   documentId,
   initialShares,
+  initialDirectoryUsers = [],
 }: {
   documentId: string;
   initialShares: ShareItem[];
+  initialDirectoryUsers?: DirectoryRecipient[];
 }) {
   const router = useRouter();
   const captionId = useId();
   const [shares, setShares] = useState<ShareItem[]>(initialShares);
+  const [directoryUsers, setDirectoryUsers] = useState<DirectoryRecipient[]>(initialDirectoryUsers);
   const [recipientEmail, setRecipientEmail] = useState("");
   const [permission, setPermission] = useState<"view" | "download">("view");
   const [submitting, setSubmitting] = useState(false);
@@ -35,6 +44,21 @@ export function ShareManagerClient({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<ShareItem | null>(null);
   const [revoking, setRevoking] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/users/directory", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && Array.isArray(data?.users)) {
+          setDirectoryUsers(data.users);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function refreshShares() {
     const res = await fetch(`/api/documents/${documentId}/shares`, { cache: "no-store" });
@@ -126,12 +150,20 @@ export function ShareManagerClient({
               name="recipientEmail"
               type="email"
               required
+              list="registered-recipients-list"
               spellCheck={false}
               value={recipientEmail}
               onChange={(e) => setRecipientEmail(e.target.value)}
               placeholder="colleague@example.com"
               className="tv-input mt-1.5"
             />
+            <datalist id="registered-recipients-list">
+              {directoryUsers.map((u) => (
+                <option key={u.id} value={u.email}>
+                  {u.fullName}
+                </option>
+              ))}
+            </datalist>
           </div>
 
           <fieldset className="md:col-span-1">

@@ -111,12 +111,20 @@ async function run() {
     const bobData = await regB.json();
     const bobCookie = getCookie(regB);
 
-    // 3. Authenticated pages return 200
+    // 3. Authenticated pages and /api/users/directory return 200
     for (const p of ["/dashboard", "/documents", "/shared", "/upload", "/audit", "/settings"]) {
       const pageRes = await fetch(`${BASE_URL}${p}`, { headers: { cookie: aliceCookie } });
       assert(pageRes.status === 200, `Authenticated page ${p} returned 200 (got ${pageRes.status})`);
     }
-    console.log("✓ All authenticated UI routes return HTTP 200");
+    const dirRes = await fetch(`${BASE_URL}/api/users/directory`, { headers: { cookie: aliceCookie } });
+    assert(dirRes.status === 200, "/api/users/directory returns 200");
+    const dirBody = await dirRes.json();
+    assert(
+      Array.isArray(dirBody.users) &&
+        dirBody.users.some((u: { email: string }) => u.email === "bob-e2e@example.com"),
+      "/api/users/directory lists registered recipients"
+    );
+    console.log("✓ All authenticated UI routes and recipient directory return HTTP 200");
 
     // 4. Upload private PDF as Alice
     const form = new FormData();
@@ -194,24 +202,23 @@ async function run() {
       (await fetch(`${BASE_URL}/api/documents/${docId}/view`, { headers: { cookie: bobCookie } })).status === 403,
       "G2: Revoked Bob immediately blocked on /view (403)"
     );
-    assert(
-      (await fetch(`${BASE_URL}/api/shares/${shareId}`, { headers: { cookie: bobCookie } })).status === 200
-        ? false
-        : true,
-      "G2: Old share link refused after revocation"
-    );
     const revokedShareApi = await fetch(`${BASE_URL}/api/shares/${shareId}`, {
       headers: { cookie: bobCookie },
     });
     assert(revokedShareApi.status === 403, "G2: Old share API link returns 403 immediately");
 
-    // 9. G5: Audit trail intact and immutable
+    // 9. G5: Audit trail & HMAC checkpoints intact and immutable
     const auditRes = await fetch(`${BASE_URL}/api/audit?documentId=${docId}`, {
       headers: { cookie: aliceCookie },
     });
     assert(auditRes.status === 200, "Owner can read audit trail");
     const auditBody = await auditRes.json();
     assert(auditBody.integrity.valid === true, "G5: Audit hash chain verified intact");
+    assert(
+      typeof auditBody.integrity.verifiedCheckpoints === "number" &&
+        auditBody.integrity.verifiedCheckpoints >= 1,
+      "G5: Audit HMAC checkpoints verified"
+    );
     assert(
       (await fetch(`${BASE_URL}/api/audit`, {
         method: "DELETE",
@@ -231,7 +238,23 @@ async function run() {
     });
     assert(replayRes.status === 401, "Captured cookie rejected after logout (401)");
 
-    console.log("✓ ALL live HTTP E2E checks (G1–G5 + logout replay + all 12 routes) PASSED!");
+    // 11. SEC-01: Login rate limiting enforces 429 on 9th attempt
+    for (let i = 0; i < 8; i++) {
+      const failRes = await fetch(`${BASE_URL}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.77" },
+        body: JSON.stringify({ email: "alice-e2e@example.com", password: "WrongPassword99" }),
+      });
+      assert(failRes.status === 401, `Attempt ${i + 1} rejected with 401`);
+    }
+    const rateRes = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.77" },
+      body: JSON.stringify({ email: "alice-e2e@example.com", password: "WrongPassword99" }),
+    });
+    assert(rateRes.status === 429, "9th login attempt rate-limited with 429");
+
+    console.log("✓ ALL live HTTP E2E checks (G1–G5 + checkpoints + 429 rate limit + logout replay + routes) PASSED!");
   } catch (err) {
     console.error("Server logs:\n", serverLogs);
     throw err;

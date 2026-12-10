@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { DbAdapter, DbClient } from "@/db/schema";
+import { getServerSecret } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
 import { parseUuid } from "@/lib/validation";
 
@@ -69,9 +70,16 @@ export interface WriteAuditInput {
   metadata?: Record<string, unknown>;
 }
 
+interface AuditCheckpointRow extends Record<string, unknown> {
+  seq_end: string | number;
+  tip_entry_hash: string;
+  checkpoint_hmac: string;
+}
+
 const GENESIS_HASH = "0".repeat(64);
 const NIL_UUID = "00000000-0000-0000-0000-000000000000";
 const AUDIT_ADVISORY_LOCK_KEY = 948271;
+const CHECKPOINT_INTERVAL = 5;
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") {
@@ -115,6 +123,13 @@ export function computeAuditEntryHash(input: {
   ].join("|");
 
   return crypto.createHash("sha256").update(payload).digest("hex");
+}
+
+export function computeCheckpointHmac(seqEnd: number, tipEntryHash: string): string {
+  return crypto
+    .createHmac("sha256", getServerSecret())
+    .update(`${seqEnd}|${tipEntryHash}`)
+    .digest("hex");
 }
 
 function mapAuditRow(row: AuditLogRow): AuditLogEntry {
@@ -215,7 +230,17 @@ export async function writeAuditLog(
     ]
   );
 
-  return mapAuditRow(inserted.rows[0]);
+  const entry = mapAuditRow(inserted.rows[0]);
+  if (entry.seq === 1 || entry.seq % CHECKPOINT_INTERVAL === 0) {
+    const checkpointHmac = computeCheckpointHmac(entry.seq, entry.entryHash);
+    await tx.query(
+      `INSERT INTO public.audit_checkpoints (seq_end, tip_entry_hash, checkpoint_hmac)
+       VALUES ($1, $2, $3)`,
+      [entry.seq, entry.entryHash, checkpointHmac]
+    );
+  }
+
+  return entry;
 }
 
 export interface AuditIntegrityReport {
@@ -223,6 +248,7 @@ export interface AuditIntegrityReport {
   totalEntries: number;
   brokenAtSeq?: number;
   reason?: string;
+  verifiedCheckpoints?: number;
 }
 
 export async function verifyAuditIntegrity(db: DbAdapter): Promise<AuditIntegrityReport> {
@@ -232,6 +258,7 @@ export async function verifyAuditIntegrity(db: DbAdapter): Promise<AuditIntegrit
 
   let expectedPrevHash = GENESIS_HASH;
   let expectedSeq = 1;
+  const hashBySeq = new Map<number, string>();
 
   for (const row of res.rows) {
     const seq = Number(row.seq);
@@ -276,13 +303,41 @@ export async function verifyAuditIntegrity(db: DbAdapter): Promise<AuditIntegrit
       };
     }
 
+    hashBySeq.set(seq, row.entry_hash);
     expectedPrevHash = row.entry_hash;
     expectedSeq += 1;
+  }
+
+  const cpRes = await db.query<AuditCheckpointRow>(
+    "SELECT seq_end, tip_entry_hash, checkpoint_hmac FROM public.audit_checkpoints ORDER BY seq_end ASC"
+  );
+
+  for (const cp of cpRes.rows) {
+    const seqEnd = Number(cp.seq_end);
+    const tipHash = hashBySeq.get(seqEnd);
+    if (!tipHash || tipHash !== cp.tip_entry_hash) {
+      return {
+        valid: false,
+        totalEntries: res.rows.length,
+        brokenAtSeq: seqEnd,
+        reason: `Audit checkpoint mismatch at seq ${seqEnd}.`,
+      };
+    }
+    const expectedHmac = computeCheckpointHmac(seqEnd, cp.tip_entry_hash);
+    if (cp.checkpoint_hmac !== expectedHmac) {
+      return {
+        valid: false,
+        totalEntries: res.rows.length,
+        brokenAtSeq: seqEnd,
+        reason: `Audit checkpoint HMAC signature mismatch at seq ${seqEnd}.`,
+      };
+    }
   }
 
   return {
     valid: true,
     totalEntries: res.rows.length,
+    verifiedCheckpoints: cpRes.rows.length,
   };
 }
 
@@ -320,7 +375,7 @@ export async function listAuditLogsForActor(
   } else if (actor.role !== "admin") {
     params.push(actor.id);
     clauses.push(
-      `(d.owner_id = $${params.length} OR (a.actor_id = $${params.length} AND a.action IN ('register', 'login', 'logout')))`
+      `(d.owner_id = $${params.length} OR (a.actor_id = $${params.length} AND a.action IN ('register', 'login', 'logout', 'access_denied')))`
     );
   }
 

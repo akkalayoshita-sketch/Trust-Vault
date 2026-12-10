@@ -24,11 +24,13 @@ export function AuditLogsClient({
   initialLogs,
   initialValid,
   initialBrokenReason,
+  initialVerifiedCheckpoints = 0,
   filteredDocumentId,
 }: {
   initialLogs: AuditLogItem[];
   initialValid: boolean;
   initialBrokenReason?: string;
+  initialVerifiedCheckpoints?: number;
   filteredDocumentId?: string;
 }) {
   const captionId = useId();
@@ -37,6 +39,7 @@ export function AuditLogsClient({
   const [verifying, setVerifying] = useState(false);
   const [chainValid, setChainValid] = useState(initialValid);
   const [brokenReason, setBrokenReason] = useState(initialBrokenReason || "");
+  const [verifiedCheckpoints, setVerifiedCheckpoints] = useState(initialVerifiedCheckpoints);
 
   const visibleLogs = initialLogs.filter((item) => {
     if (actionFilter !== "all" && item.action !== actionFilter) return false;
@@ -58,6 +61,9 @@ export function AuditLogsClient({
         const data = await res.json();
         setChainValid(Boolean(data.integrity?.valid));
         setBrokenReason(data.integrity?.reason || "");
+        if (typeof data.integrity?.verifiedCheckpoints === "number") {
+          setVerifiedCheckpoints(data.integrity.verifiedCheckpoints);
+        }
       }
     } finally {
       setVerifying(false);
@@ -87,7 +93,7 @@ export function AuditLogsClient({
             </p>
             <p className="mt-0.5 text-xs opacity-90">
               {chainValid
-                ? "Database triggers block UPDATE and DELETE on audit_logs; no edits or gaps detected."
+                ? `Database triggers block UPDATE and DELETE on audit_logs and audit_checkpoints (${verifiedCheckpoints} HMAC checkpoints verified); no edits or gaps detected.`
                 : brokenReason || "An unexpected discrepancy was detected in the audit chain."}
             </p>
           </div>

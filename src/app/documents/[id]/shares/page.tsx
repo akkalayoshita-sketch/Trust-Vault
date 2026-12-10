@@ -4,7 +4,7 @@ import { redirect } from "next/navigation";
 import { ArrowLeft, ShieldAlert } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { ShareManagerClient } from "@/components/ShareManagerClient";
-import { getCurrentUser } from "@/lib/auth";
+import { getCurrentUser, listRegisteredRecipients, type DirectoryUser } from "@/lib/auth";
 import { authorizeDocumentAccess, listDocumentShares } from "@/lib/documents";
 import { ApiError } from "@/lib/errors";
 
@@ -23,12 +23,16 @@ export default async function ShareManagementPage(props: {
 
   let docTitle = "";
   let shares: Awaited<ReturnType<typeof listDocumentShares>> = [];
+  let directoryUsers: DirectoryUser[] = [];
   let errorMsg = "";
 
   try {
     const authz = await authorizeDocumentAccess(id, user, "share");
     docTitle = authz.doc.title;
-    shares = await listDocumentShares(id, user);
+    [shares, directoryUsers] = await Promise.all([
+      listDocumentShares(id, user),
+      listRegisteredRecipients(user),
+    ]);
   } catch (err) {
     errorMsg =
       err instanceof ApiError
@@ -78,7 +82,11 @@ export default async function ShareManagementPage(props: {
           </p>
         </div>
 
-        <ShareManagerClient documentId={id} initialShares={shares} />
+        <ShareManagerClient
+          documentId={id}
+          initialShares={shares}
+          initialDirectoryUsers={directoryUsers}
+        />
       </div>
     </AppShell>
   );

@@ -11,6 +11,19 @@ type GlobalDbCache = {
 
 const globalForDb = globalThis as unknown as GlobalDbCache;
 
+function sanitizePgConnectionString(databaseUrl: string, useSsl: boolean): string {
+  if (!useSsl) return databaseUrl;
+  try {
+    const parsed = new URL(databaseUrl);
+    // Strip sslmode/uselibpqcompat so pg uses explicit ssl: { rejectUnauthorized: false } for Supavisor TLS
+    parsed.searchParams.delete("sslmode");
+    parsed.searchParams.delete("uselibpqcompat");
+    return parsed.toString();
+  } catch {
+    return databaseUrl;
+  }
+}
+
 function createPgPoolAdapter(databaseUrl: string): DbAdapter {
   const useSsl =
     !databaseUrl.includes("localhost") &&
@@ -18,8 +31,10 @@ function createPgPoolAdapter(databaseUrl: string): DbAdapter {
     !databaseUrl.includes("sslmode=disable");
 
   const pool = new Pool({
-    connectionString: databaseUrl,
-    max: 10,
+    connectionString: sanitizePgConnectionString(databaseUrl, useSsl),
+    max: process.env.VERCEL === "1" ? 5 : 10,
+    idleTimeoutMillis: 20_000,
+    connectionTimeoutMillis: 10_000,
     ssl: useSsl ? { rejectUnauthorized: false } : undefined,
   });
 
@@ -109,20 +124,25 @@ export async function getDb(): Promise<DbAdapter> {
   }
   if (!globalForDb.__trustvaultDbPromise) {
     globalForDb.__trustvaultDbPromise = (async () => {
-      const mode = getRuntimeMode();
-      let adapter: DbAdapter;
-      if (mode === "supabase") {
-        const { databaseUrl } = getSupabaseConfig();
-        adapter = createPgPoolAdapter(databaseUrl);
-        await runMigrations(adapter);
-      } else if (mode === "local-test") {
-        adapter = await createPGliteAdapter();
-      } else {
-        const pgDir = path.join(getLocalDataRoot(), "pg");
-        adapter = await createPGliteAdapter(pgDir);
+      try {
+        const mode = getRuntimeMode();
+        let adapter: DbAdapter;
+        if (mode === "supabase") {
+          const { databaseUrl } = getSupabaseConfig();
+          adapter = createPgPoolAdapter(databaseUrl);
+          await runMigrations(adapter);
+        } else if (mode === "local-test") {
+          adapter = await createPGliteAdapter();
+        } else {
+          const pgDir = path.join(getLocalDataRoot(), "pg");
+          adapter = await createPGliteAdapter(pgDir);
+        }
+        globalForDb.__trustvaultDbInstance = adapter;
+        return adapter;
+      } catch (err) {
+        globalForDb.__trustvaultDbPromise = undefined;
+        throw err;
       }
-      globalForDb.__trustvaultDbInstance = adapter;
-      return adapter;
     })();
   }
   return globalForDb.__trustvaultDbPromise;

@@ -11,6 +11,8 @@ const eslintConfig = defineConfig([
     ".next/**",
     "out/**",
     "build/**",
+    ".trustvault-local-data/**",
+    "coverage/**",
     "next-env.d.ts",
   ]),
 ]);

@@ -27,6 +27,7 @@ export default async function AuditLogsPage(props: {
   let integrity: Awaited<ReturnType<typeof verifyAuditIntegrity>> = {
     valid: true,
     totalEntries: 0,
+    verifiedCheckpoints: 0,
   };
   let deniedMessage = "";
 
@@ -80,6 +81,7 @@ export default async function AuditLogsPage(props: {
           initialLogs={logs}
           initialValid={integrity.valid}
           initialBrokenReason={integrity.reason}
+          initialVerifiedCheckpoints={integrity.verifiedCheckpoints ?? 0}
           filteredDocumentId={documentId}
         />
       </div>

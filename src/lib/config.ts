@@ -3,51 +3,106 @@ import path from "node:path";
 
 export type RuntimeMode = "supabase" | "local" | "local-test";
 
-const DEFAULT_MAX_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
+// 4 MB cap keeps direct server uploads safely beneath Vercel's 4.5 MB serverless payload limit.
+const DEFAULT_MAX_FILE_BYTES = 4 * 1024 * 1024;
+
+function isConfiguredValue(val: string | undefined): boolean {
+  const trimmed = val?.trim() || "";
+  if (!trimmed) return false;
+  if (
+    trimmed.includes("your-project-ref") ||
+    trimmed.includes("your-supabase-") ||
+    trimmed.includes("your-db-password") ||
+    trimmed.includes("replace-with-")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function getFirstConfigured(...values: (string | undefined)[]): string {
+  for (const val of values) {
+    if (isConfiguredValue(val)) {
+      return val!.trim();
+    }
+  }
+  return "";
+}
+
+export function getSupabaseConfig() {
+  return {
+    url: getFirstConfigured(process.env.NEXT_PUBLIC_SUPABASE_URL, process.env.SUPABASE_URL),
+    anonKey: getFirstConfigured(
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+      process.env.SUPABASE_ANON_KEY,
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
+      process.env.SUPABASE_PUBLISHABLE_KEY
+    ),
+    serviceRoleKey: getFirstConfigured(
+      process.env.SUPABASE_SERVICE_ROLE_KEY,
+      process.env.SUPABASE_SECRET_KEY
+    ),
+    storageBucket:
+      getFirstConfigured(process.env.SUPABASE_STORAGE_BUCKET) || "trustvault-documents",
+    databaseUrl: getFirstConfigured(
+      process.env.DATABASE_URL,
+      process.env.POSTGRES_URL,
+      process.env.POSTGRES_PRISMA_URL,
+      process.env.POSTGRES_URL_NON_POOLING
+    ),
+  };
+}
+
+export function hasCompleteSupabaseEnv(): boolean {
+  const cfg = getSupabaseConfig();
+  return Boolean(cfg.url && cfg.anonKey && cfg.serviceRoleKey && cfg.databaseUrl);
+}
 
 export function getRuntimeMode(): RuntimeMode {
   const explicit = process.env.TRUSTVAULT_RUNTIME_MODE?.trim();
   if (explicit === "local-test" || process.env.VITEST === "true" || process.env.NODE_ENV === "test") {
     return "local-test";
   }
-  if (
-    explicit === "supabase" &&
-    Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL) &&
-    Boolean(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) &&
-    Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY) &&
-    Boolean(process.env.DATABASE_URL)
-  ) {
-    return "supabase";
-  }
-  if (
-    Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL) &&
-    Boolean(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) &&
-    Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY) &&
-    Boolean(process.env.DATABASE_URL)
-  ) {
-    return "supabase";
-  }
-  return "local";
-}
 
-export function getSupabaseConfig() {
-  return {
-    url: process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() || "",
-    anonKey: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() || "",
-    serviceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || "",
-    storageBucket: process.env.SUPABASE_STORAGE_BUCKET?.trim() || "trustvault-documents",
-    databaseUrl: process.env.DATABASE_URL?.trim() || "",
-  };
+  const completeSupabase = hasCompleteSupabaseEnv();
+
+  if (explicit === "supabase" || process.env.VERCEL === "1") {
+    if (!completeSupabase) {
+      const cfg = getSupabaseConfig();
+      const missing: string[] = [];
+      if (!cfg.url) missing.push("NEXT_PUBLIC_SUPABASE_URL/SUPABASE_URL");
+      if (!cfg.anonKey) missing.push("NEXT_PUBLIC_SUPABASE_ANON_KEY/SUPABASE_ANON_KEY");
+      if (!cfg.serviceRoleKey) missing.push("SUPABASE_SERVICE_ROLE_KEY/SUPABASE_SECRET_KEY");
+      if (!cfg.databaseUrl) missing.push("DATABASE_URL/POSTGRES_URL");
+      throw new Error(
+        `Supabase production mode is active (TRUSTVAULT_RUNTIME_MODE=supabase or Vercel), but required environment variables are missing: ${missing.join(", ")}`
+      );
+    }
+    return "supabase";
+  }
+
+  if (explicit === "local") {
+    return "local";
+  }
+
+  if (completeSupabase) {
+    return "supabase";
+  }
+
+  return "local";
 }
 
 const globalForSecret = globalThis as unknown as { __trustvaultEphemeralSecret?: string };
 
 export function getServerSecret(): string {
   const configured = process.env.TRUSTVAULT_SERVER_SECRET?.trim();
-  if (configured && configured.length >= 32) {
-    return configured;
+  if (isConfiguredValue(configured) && configured!.length >= 32) {
+    return configured!;
   }
-  if (process.env.NODE_ENV === "production" && getRuntimeMode() === "supabase") {
+  if (
+    process.env.NODE_ENV === "production" &&
+    (getRuntimeMode() === "supabase" || process.env.VERCEL === "1")
+  ) {
     throw new Error(
       "TRUSTVAULT_SERVER_SECRET must be set to at least 32 characters in production."
     );
@@ -73,7 +128,7 @@ export function getLocalDataRoot(): string {
 
 export const UPLOAD_CONSTRAINTS = {
   maxBytes: DEFAULT_MAX_FILE_BYTES,
-  maxBytesLabel: "25 MB",
+  maxBytesLabel: "4 MB",
   allowedMimeTypes: [
     "application/pdf",
     "image/png",

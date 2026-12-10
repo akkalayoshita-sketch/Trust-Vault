@@ -16,6 +16,7 @@ export async function GET(request: NextRequest) {
             valid: fullIntegrity.valid,
             brokenAtSeq: fullIntegrity.brokenAtSeq,
             reason: fullIntegrity.reason,
+            verifiedCheckpoints: fullIntegrity.verifiedCheckpoints,
           };
     return NextResponse.json(
       { integrity },

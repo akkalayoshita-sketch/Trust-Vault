@@ -1,8 +1,11 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { Lock, UploadCloud } from "lucide-react";
+
+const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
 
 export function UploadForm() {
   const router = useRouter();
@@ -10,6 +13,8 @@ export function UploadForm() {
   const [description, setDescription] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [progress, setProgress] = useState<number>(0);
+  const [uploadedDocId, setUploadedDocId] = useState<string | null>(null);
   const [error, setError] = useState("");
 
   async function onSubmit(e: FormEvent) {
@@ -18,8 +23,18 @@ export function UploadForm() {
       setError("Please select a file to upload.");
       return;
     }
+    if (file.size === 0) {
+      setError("Uploaded file cannot be empty.");
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setError("File exceeds the 4 MB maximum upload size.");
+      return;
+    }
 
     setSubmitting(true);
+    setProgress(0);
+    setUploadedDocId(null);
     setError("");
 
     try {
@@ -28,20 +43,38 @@ export function UploadForm() {
       form.set("description", description.trim());
       form.set("file", file);
 
-      const res = await fetch("/api/documents", {
-        method: "POST",
-        body: form,
+      const data = await new Promise<{ document?: { id: string }; error?: string }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/api/documents");
+        xhr.upload.onprogress = (evt) => {
+          if (evt.lengthComputable && evt.total > 0) {
+            setProgress(Math.min(99, Math.round((evt.loaded / evt.total) * 100)));
+          }
+        };
+        xhr.onload = () => {
+          setProgress(100);
+          let parsed: { document?: { id: string }; error?: string } | null = null;
+          try {
+            parsed = JSON.parse(xhr.responseText);
+          } catch {
+            parsed = null;
+          }
+          if (xhr.status >= 200 && xhr.status < 300 && parsed?.document?.id) {
+            resolve(parsed);
+          } else {
+            reject(new Error(parsed?.error || "Failed to upload document."));
+          }
+        };
+        xhr.onerror = () => reject(new Error("Network error while uploading document."));
+        xhr.send(form);
       });
-      const data = await res.json().catch(() => null);
-      if (!res.ok) {
-        setError(data?.error || "Failed to upload document.");
-        return;
-      }
 
-      router.push(`/documents/${data.document.id}`);
+      const docId = data.document!.id;
+      setUploadedDocId(docId);
+      router.push(`/documents/${docId}`);
       router.refresh();
-    } catch {
-      setError("Network error while uploading document.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Network error while uploading document.");
     } finally {
       setSubmitting(false);
     }
@@ -62,6 +95,24 @@ export function UploadForm() {
           className="rounded-xl border border-[var(--danger)] bg-[var(--danger-soft)] px-4 py-3 text-sm font-medium text-[var(--danger)]"
         >
           {error}
+        </div>
+      )}
+
+      {uploadedDocId && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--success)] bg-[var(--success-soft)] px-4 py-3 text-sm font-medium text-[var(--success)]"
+        >
+          <span>Document uploaded privately.</span>
+          <div className="flex gap-3 text-xs font-semibold">
+            <Link href={`/documents/${uploadedDocId}`} className="underline">
+              Open Document
+            </Link>
+            <Link href={`/documents/${uploadedDocId}/shares`} className="underline">
+              Manage Shares
+            </Link>
+          </div>
         </div>
       )}
 
@@ -103,7 +154,7 @@ export function UploadForm() {
           Select file <span aria-hidden="true">*</span>
         </label>
         <span id="upload-file-hint" className="mt-0.5 block text-xs text-[var(--text-secondary)]">
-          Max 25 MB. Allowed: PDF, PNG, JPEG, WebP, TXT, MD, CSV, JSON, DOC, DOCX, XLSX (HTML/SVG executable files are blocked).
+          Max 4 MB. Allowed: PDF, PNG, JPEG, WebP, TXT, MD, CSV, JSON, DOC, DOCX, XLSX (HTML/SVG executable files are blocked).
         </span>
         <input
           id="upload-file"
@@ -115,6 +166,11 @@ export function UploadForm() {
           onChange={(e) => {
             const selected = e.target.files?.[0] ?? null;
             setFile(selected);
+            if (selected && selected.size > MAX_UPLOAD_BYTES) {
+              setError("File exceeds the 4 MB maximum upload size.");
+            } else {
+              setError("");
+            }
             if (selected && !title.trim()) {
               setTitle(selected.name.replace(/\.[^.]+$/, ""));
             }
@@ -123,13 +179,28 @@ export function UploadForm() {
         />
       </div>
 
+      {submitting && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
+            <span>Uploading privately...</span>
+            <span>{progress}%</span>
+          </div>
+          <progress
+            value={progress}
+            max={100}
+            aria-label="Document upload progress"
+            className="h-2 w-full overflow-hidden rounded-full"
+          />
+        </div>
+      )}
+
       <button
         type="submit"
         disabled={submitting}
         className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--brand)] px-5 py-3 text-sm font-semibold text-[var(--brand-ink)] hover:opacity-90 disabled:opacity-60"
       >
         <UploadCloud className="h-4 w-4" aria-hidden="true" />
-        <span>{submitting ? "Encrypting & Uploading..." : "Upload Privately"}</span>
+        <span>{submitting ? "Uploading Privately..." : "Upload Privately"}</span>
       </button>
     </form>
   );

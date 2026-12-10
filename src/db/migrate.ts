@@ -1,7 +1,23 @@
+import fs from "node:fs";
+import path from "node:path";
 import { getDb } from "@/lib/db";
 import { getRuntimeMode } from "@/lib/config";
 
+function loadLocalEnvFiles() {
+  for (const filename of [".env.local", ".env"]) {
+    const filePath = path.join(process.cwd(), filename);
+    if (fs.existsSync(filePath) && typeof process.loadEnvFile === "function") {
+      try {
+        process.loadEnvFile(filePath);
+      } catch {
+        // Ignore if already loaded or unreadable
+      }
+    }
+  }
+}
+
 async function main() {
+  loadLocalEnvFiles();
   const mode = getRuntimeMode();
   console.log(`[TrustVault] Verifying database migrations in "${mode}" mode...`);
   const db = await getDb();

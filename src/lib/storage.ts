@@ -1,11 +1,34 @@
 import fs from "node:fs";
 import path from "node:path";
-import { getLocalDataRoot, getRuntimeMode, getSupabaseConfig } from "@/lib/config";
+import { getLocalDataRoot, getRuntimeMode, getSupabaseConfig, UPLOAD_CONSTRAINTS } from "@/lib/config";
 import { getSupabaseAdminClient } from "@/lib/supabase";
 
 const globalForStorage = globalThis as unknown as {
   __trustvaultTestStorage?: Map<string, Buffer>;
+  __trustvaultVerifiedBuckets?: Set<string>;
 };
+
+async function ensureSupabasePrivateBucket(storageBucket: string): Promise<void> {
+  if (!globalForStorage.__trustvaultVerifiedBuckets) {
+    globalForStorage.__trustvaultVerifiedBuckets = new Set<string>();
+  }
+  if (globalForStorage.__trustvaultVerifiedBuckets.has(storageBucket)) {
+    return;
+  }
+
+  const admin = getSupabaseAdminClient();
+  const { error: getErr } = await admin.storage.getBucket(storageBucket);
+  if (getErr) {
+    const { error: createErr } = await admin.storage.createBucket(storageBucket, {
+      public: false,
+      fileSizeLimit: UPLOAD_CONSTRAINTS.maxBytes,
+    });
+    if (createErr && !createErr.message.toLowerCase().includes("already exists")) {
+      throw new Error(`Private bucket initialization failed: ${createErr.message}`);
+    }
+  }
+  globalForStorage.__trustvaultVerifiedBuckets.add(storageBucket);
+}
 
 function getTestStorageMap(): Map<string, Buffer> {
   if (!globalForStorage.__trustvaultTestStorage) {
@@ -33,6 +56,7 @@ export async function putObject(
 
   if (mode === "supabase") {
     const { storageBucket } = getSupabaseConfig();
+    await ensureSupabasePrivateBucket(storageBucket);
     const admin = getSupabaseAdminClient();
     const { error } = await admin.storage.from(storageBucket).upload(storageKey, bytes, {
       contentType: mimeType,

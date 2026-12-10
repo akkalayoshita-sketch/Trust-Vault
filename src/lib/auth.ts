@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import bcrypt from "bcryptjs";
 import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
 import type { NextRequest, NextResponse } from "next/server";
@@ -10,6 +11,7 @@ import {
 } from "@/lib/config";
 import { getDb } from "@/lib/db";
 import { ApiError } from "@/lib/errors";
+import { enforceAuthRateLimit, getClientIp, resetAuthRateLimit } from "@/lib/rateLimit";
 import { getSupabaseAdminClient } from "@/lib/supabase";
 import { writeAuditLog } from "@/lib/audit";
 
@@ -19,6 +21,12 @@ export interface AuthUser {
   fullName: string;
   role: "user" | "admin";
   createdAt: string;
+}
+
+export interface DirectoryUser {
+  id: string;
+  email: string;
+  fullName: string;
 }
 
 interface ProfileRow extends Record<string, unknown> {
@@ -37,14 +45,16 @@ interface SessionCookiePayload {
 }
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const BCRYPT_COST = 12;
 
 export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString("hex");
-  const derived = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 }).toString("hex");
-  return `scrypt$${salt}$${derived}`;
+  return bcrypt.hashSync(password, BCRYPT_COST);
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
+  if (storedHash.startsWith("$2")) {
+    return bcrypt.compareSync(password, storedHash);
+  }
   const parts = storedHash.split("$");
   if (parts.length !== 3 || parts[0] !== "scrypt") {
     return false;
@@ -207,6 +217,45 @@ export function clearSessionCookie(
   });
 }
 
+async function revokePriorCookieIfPresent(request: Request | NextRequest): Promise<void> {
+  const mode = getRuntimeMode();
+  if (mode === "supabase") return;
+
+  const reqCookies = await readAllCookies(request);
+  const token = reqCookies.find((c) => c.name === SESSION_COOKIE_NAME)?.value;
+  if (!token) return;
+
+  const payload = verifySignedSessionToken(token);
+  if (!payload) return;
+
+  const db = await getDb();
+  await db.query(
+    `INSERT INTO public.revoked_sessions (jti, user_id)
+     SELECT $1, id FROM public.profiles WHERE id = $2
+     ON CONFLICT (jti) DO NOTHING`,
+    [payload.jti, payload.sub]
+  );
+}
+
+async function recordFailedLoginAudit(normalizedEmail: string): Promise<void> {
+  const db = await getDb();
+  const existing = await db.query<{ id: string; email: string }>(
+    "SELECT id, email FROM public.profiles WHERE email = $1 LIMIT 1",
+    [normalizedEmail]
+  );
+  if (existing.rows.length === 0) return;
+
+  const target = existing.rows[0];
+  await db.transaction(async (tx) => {
+    await writeAuditLog(tx, {
+      actorId: target.id,
+      actorEmail: target.email,
+      action: "access_denied",
+      metadata: { reason: "invalid_credentials" },
+    });
+  });
+}
+
 export async function getCurrentUser(request?: Request | NextRequest): Promise<AuthUser | null> {
   const mode = getRuntimeMode();
   const db = await getDb();
@@ -263,6 +312,15 @@ export async function registerUser(
   request: Request | NextRequest,
   response: NextResponse
 ): Promise<AuthUser> {
+  const clientIp = getClientIp(request);
+  await enforceAuthRateLimit(`register:${clientIp}`, {
+    maxAttempts: 20,
+    windowMs: 15 * 60 * 1000,
+    blockMs: 15 * 60 * 1000,
+  });
+
+  await revokePriorCookieIfPresent(request);
+
   const db = await getDb();
   const mode = getRuntimeMode();
   const normalizedEmail = input.email.trim().toLowerCase();
@@ -348,9 +406,20 @@ export async function loginUser(
   request: Request | NextRequest,
   response: NextResponse
 ): Promise<AuthUser> {
+  const normalizedEmail = input.email.trim().toLowerCase();
+  const clientIp = getClientIp(request);
+  const rateKey = `login:${clientIp}:${normalizedEmail}`;
+
+  await enforceAuthRateLimit(rateKey, {
+    maxAttempts: 8,
+    windowMs: 15 * 60 * 1000,
+    blockMs: 15 * 60 * 1000,
+  });
+
+  await revokePriorCookieIfPresent(request);
+
   const db = await getDb();
   const mode = getRuntimeMode();
-  const normalizedEmail = input.email.trim().toLowerCase();
 
   if (mode === "supabase") {
     const reqCookies = await readAllCookies(request);
@@ -360,6 +429,7 @@ export async function loginUser(
       password: input.password,
     });
     if (error || !data.user) {
+      await recordFailedLoginAudit(normalizedEmail);
       throw new ApiError(401, "Invalid email or password.", "INVALID_CREDENTIALS");
     }
     const authUser = data.user;
@@ -368,14 +438,14 @@ export async function loginUser(
         ? authUser.user_metadata.full_name.trim()
         : normalizedEmail.split("@")[0];
 
-    return db.transaction(async (tx) => {
+    const profile = await db.transaction(async (tx) => {
       const existing = await tx.query<ProfileRow>(
         "SELECT id, email, full_name, role, NULL AS password_hash, created_at FROM public.profiles WHERE id = $1 LIMIT 1",
         [authUser.id]
       );
-      let profile: AuthUser;
+      let resolved: AuthUser;
       if (existing.rows.length > 0) {
-        profile = mapProfile(existing.rows[0]);
+        resolved = mapProfile(existing.rows[0]);
       } else {
         const created = await tx.query<ProfileRow>(
           `INSERT INTO public.profiles (id, email, full_name, role, password_hash)
@@ -383,18 +453,21 @@ export async function loginUser(
            RETURNING id, email, full_name, role, NULL AS password_hash, created_at`,
           [authUser.id, normalizedEmail, fallbackName]
         );
-        profile = mapProfile(created.rows[0]);
+        resolved = mapProfile(created.rows[0]);
       }
 
       await writeAuditLog(tx, {
-        actorId: profile.id,
-        actorEmail: profile.email,
+        actorId: resolved.id,
+        actorEmail: resolved.email,
         action: "login",
         metadata: { method: "password" },
       });
 
-      return profile;
+      return resolved;
     });
+
+    await resetAuthRateLimit(rateKey);
+    return profile;
   }
 
   const profileRes = await db.query<ProfileRow>(
@@ -407,6 +480,7 @@ export async function loginUser(
     throw new ApiError(401, "Invalid email or password.", "INVALID_CREDENTIALS");
   }
   if (!verifyPassword(input.password, row.password_hash)) {
+    await recordFailedLoginAudit(normalizedEmail);
     throw new ApiError(401, "Invalid email or password.", "INVALID_CREDENTIALS");
   }
 
@@ -420,6 +494,7 @@ export async function loginUser(
     return mapProfile(row);
   });
 
+  await resetAuthRateLimit(rateKey);
   attachSessionCookie(response, createSignedSessionToken(profile.id), request);
   return profile;
 }
@@ -488,4 +563,21 @@ export async function updateUserProfile(
   }
 
   return mapProfile(updated.rows[0]);
+}
+
+export async function listRegisteredRecipients(actor: AuthUser): Promise<DirectoryUser[]> {
+  const db = await getDb();
+  const res = await db.query<{ id: string; email: string; full_name: string }>(
+    `SELECT id, email, full_name
+     FROM public.profiles
+     WHERE id <> $1
+     ORDER BY full_name ASC, email ASC
+     LIMIT 100`,
+    [actor.id]
+  );
+  return res.rows.map((r) => ({
+    id: r.id,
+    email: r.email,
+    fullName: r.full_name,
+  }));
 }
